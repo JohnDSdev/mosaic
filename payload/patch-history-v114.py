@@ -9,7 +9,7 @@ if s.count(anchor)!=1: raise SystemExit('Settings anchor missing')
 js = r'''
 // History uses the existing vault encryption, immutable numbered snapshots and sync lock.
 let historyRequest=0;
-const historyCache=new Map();
+let historyRestoring=false;
 function historySummary(s){
   const live=k=>Object.values(s[k]||{}).filter(x=>!x.deleted);
   const pages=live('pages'), notebooks=live('notebooks'), sections=live('sections');
@@ -76,33 +76,48 @@ function exportHistorySnapshot(seq,snap){
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},5000);
 }
 async function restoreHistory(seq,snap,end){
-  if(syncing){showToast('Sync is already running. Try again when it finishes.');return}
+  if(historyRestoring||syncing){showToast('Sync is already running. Try again when it finishes.');return}
   if(!navigator.onLine){showToast('Connect to the internet before restoring.');return}
-  const button=$('#historyConfirm');button.disabled=true;
+  if(view.type==='editor'){showToast('Close the open note before restoring.');return}
+  const button=$('#historyConfirm'), cancel=$('#historyBack');
+  button.disabled=true;if(cancel)cancel.disabled=true;
+  historyRestoring=true;
   clearTimeout(syncTimer);
+  let ownsSync=false, published=false;
   try{
     await syncNow();
     if(config.syncError)throw new Error('Could not back up current notes: '+config.syncError);
-    if(syncing)throw new Error('Another sync is running.');
-    syncing=true;
+    if(syncing||!baseState||!same(state,baseState))throw new Error('Current notes have not finished syncing. Try again.');
+    syncing=true;ownsSync=true;
+    syncController=new AbortController();
+    const {signal}=syncController;
     clearTimeout(syncTimer);
     updateSyncUI();
-    // Do not overwrite cloud history. Abort if another device publishes during restore.
-    const latest=await findLatestSeq();
+    const latest=await findLatestSeq(signal);
+    if(signal.aborted)throw new Error('Restore cancelled before uploading.');
     if(latest!==(config.lastSeq||0))throw new Error('Another device synced during restore. Try again.');
     const restored=clone(snap);
     restored.updatedAt=now();
     const next=latest+1;
-    const result=await uploadSnapshot(next,restored);
+    const result=await uploadSnapshot(next,restored,signal);
+    if(!result)throw new Error('Restore cancelled before uploading.');
     if(result.conflict)throw new Error('Another device synced during restore. Try again.');
-    // Leave the old editor before replacing state, so it cannot save stale content.
+    published=true;
     clearTimeout(saveTimer);activePageId=null;view={type:'home'};
     state=restored;baseState=clone(restored);config.lastSeq=next;config.lastSync=now();config.syncError='';
     await persist();
+    historyRestoring=false;
     closeModal();setView({type:'home'});
     showToast('Restored snapshot #'+seq+' as #'+next,4200);
-  }catch(e){showToast('Restore failed: '+e.message,5000);if(button.isConnected)button.disabled=false}
-  finally{syncing=false;updateSyncUI()}
+  }catch(e){
+    showToast(published?'Cloud restore succeeded, but local save failed. Reopen Mosaic to sync: '+e.message:'Restore failed: '+e.message,5000);
+    if(button.isConnected)button.disabled=false;
+    if(cancel?.isConnected)cancel.disabled=false;
+  }finally{
+    historyRestoring=false;
+    if(ownsSync){syncing=false;syncController=null}
+    updateSyncUI();
+  }
 }
 '''
 # The existing HTML contains one inline script and a Settings Cloud card.
@@ -113,6 +128,9 @@ s=s.replace(old,old+'<button class="btn" id="historyBtn">Version history</button
 old="$('#cloudHelp').onclick=cloudHelp;"
 assert s.count(old)==1
 s=s.replace(old,old+"$('#historyBtn').onclick=()=>showHistory();",1)
+old="function closeModal(){modalShade.classList.remove('show');modal.innerHTML=''}"
+assert s.count(old)==1
+s=s.replace(old,"function closeModal(){if(historyRestoring)return;modalShade.classList.remove('show');modal.innerHTML=''}",1)
 p.write_text(s)
 (root/'index.html').write_text(s)
 m=re.search(r'<script>(.*?)</script>',s,re.S)
